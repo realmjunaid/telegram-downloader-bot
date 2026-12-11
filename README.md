@@ -88,7 +88,7 @@ Optional variables:
 ALLOWED_IDS=123456789        # only this Telegram user ID may use the bot (empty = everyone)
 MEGA_EMAIL=you@example.com   # higher Mega quota (optional)
 MEGA_PASSWORD=your-password  # higher Mega quota (optional)
-MAX_CONCURRENT_JOBS=5        # jobs downloading at the same time (default 5)
+MAX_CONCURRENT_JOBS=5        # non-torrent jobs at once (default 5); torrents unlimited
 ```
 
 > Get your numeric ID from [@userinfobot](https://t.me/userinfobot).

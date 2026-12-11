@@ -1373,6 +1373,16 @@ def is_torrent_url(url: str) -> bool:
     return low.split('?', 1)[0].endswith('.torrent')
 
 
+def is_torrent_job_text(text: str) -> bool:
+    """True when route_url would send this message to send_torrent (no JOB_SEM)."""
+    if extract_magnet(text or ""):
+        return True
+    urls = [u.rstrip('.,;:!?)\'"')
+            for u in URL_RE.findall(text or "")
+            if u.rstrip('.,;:!?)\'"')]
+    return bool(urls) and is_torrent_url(urls[0])
+
+
 async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
@@ -1388,13 +1398,16 @@ async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
               f"(ALLOWED_IDS={ALLOWED_IDS or 'empty'})", flush=True)
         return
     print(f"URL job from user_id={getattr(user, 'id', None)}: {text[:120]}", flush=True)
-    # concurrent job limit — too many jobs at once can fill the disk
+    # Torrents are unlimited; JOB_SEM only caps non-torrent downloads.
+    if is_torrent_job_text(text):
+        await route_url(update, text)
+        return
     async with JOB_SEM:
         await route_url(update, text)
 
 
 async def torrent_doc_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """User sent a .torrent document — download it then run the torrent job."""
+    """User sent a .torrent document — download it then run the torrent job (no job cap)."""
     msg = update.message
     if not msg or not msg.document:
         return
@@ -1406,20 +1419,19 @@ async def torrent_doc_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         print(f"Ignored .torrent from unauthorized user_id={user.id}", flush=True)
         return
     print(f"Torrent file from user_id={getattr(user, 'id', None)}: {msg.document.file_name}", flush=True)
-    async with JOB_SEM:
-        staging = tempfile.mkdtemp(prefix="tgdl_")
+    staging = tempfile.mkdtemp(prefix="tgdl_")
+    try:
+        tpath = os.path.join(staging, "input.torrent")
+        tg_file = await msg.document.get_file()
+        await tg_file.download_to_drive(custom_path=tpath)
+        await send_torrent(msg, tpath)
+    except Exception as e:
         try:
-            tpath = os.path.join(staging, "input.torrent")
-            tg_file = await msg.document.get_file()
-            await tg_file.download_to_drive(custom_path=tpath)
-            await send_torrent(msg, tpath)
-        except Exception as e:
-            try:
-                await msg.reply_text(f"Torrent error: {str(e)[:200]}")
-            except Exception:
-                pass
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            await msg.reply_text(f"Torrent error: {str(e)[:200]}")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 async def route_url(update: Update, text: str = None):
