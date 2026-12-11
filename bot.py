@@ -1973,6 +1973,49 @@ def gallery_url_from_torrent_meta(meta: dict):
     return m.group(0).rstrip("/") + "/" if m else None
 
 
+def eh_gid_from_torrent_source(source: str, torrent_bytes: bytes = None) -> str:
+    """ehtracker /get/GID/... or announce URL embeds the gallery id."""
+    m = re.search(r'ehtracker\.org/get/(\d+)/', source or "", re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r'ehtracker\.org/(\d+)/announce', source or "", re.I)
+    if m:
+        return m.group(1)
+    if torrent_bytes:
+        # announce is plain ASCII in the bencoded file
+        m = re.search(br'ehtracker\.org/(\d+)/announce', torrent_bytes)
+        if m:
+            return m.group(1).decode("ascii", "replace")
+        m = re.search(br'ehtracker\.org/get/(\d+)/', torrent_bytes)
+        if m:
+            return m.group(1).decode("ascii", "replace")
+    return ""
+
+
+def resolve_eh_gallery_url(gid: str) -> str:
+    """Look up https://e-hentai.org/g/{gid}/{token}/ via site search (gid:N)."""
+    if not gid or not gid.isdigit():
+        return ""
+    from urllib.parse import quote
+    search = f"https://e-hentai.org/?f_search={quote('gid:' + gid)}"
+    res = safe_get(search, timeout=30, retries=PAGE_RETRIES, quiet=True)
+    if res is None or not res.text:
+        return ""
+    m = re.search(
+        rf'https?://(?:e-hentai\.org|exhentai\.org)/g/{re.escape(gid)}/([0-9a-f]+)/?',
+        res.text,
+        re.I,
+    )
+    if not m:
+        # relative href="/g/GID/TOKEN/"
+        m = re.search(rf'href="(/g/{re.escape(gid)}/([0-9a-f]+)/?)"', res.text, re.I)
+        if m:
+            return f"https://e-hentai.org/g/{gid}/{m.group(2)}/"
+        return ""
+    token = m.group(1)
+    return f"https://e-hentai.org/g/{gid}/{token}/"
+
+
 def load_torrent_bytes(source: str) -> bytes:
     """Local path or http(s) .torrent URL → raw bytes."""
     if os.path.isfile(source):
@@ -2290,6 +2333,11 @@ async def send_torrent(message, source: str):
         meta = await asyncio.to_thread(parse_torrent_bytes, data)
 
         gallery = gallery_url_from_torrent_meta(meta)
+        if not gallery:
+            gid = eh_gid_from_torrent_source(src, data)
+            if gid:
+                await status.edit_text(f"Resolving EH gallery gid:{gid}...")
+                gallery = await asyncio.to_thread(resolve_eh_gallery_url, gid)
         if gallery:
             print(f" Torrent → EH gallery: {gallery}", flush=True)
             await status.edit_text(f"EH gallery found — downloading originals...\n{gallery}")
