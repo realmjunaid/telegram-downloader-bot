@@ -1332,7 +1332,7 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "- Facebook post (photo/video)\n"
         "- Instagram post/reel\n"
         "- YouTube / TikTok video\n"
-        "- Magnet link / .torrent file\n"
+        "- EH .torrent / ehtracker (or magnet if aria2 exists)\n"
         "- Any direct file link\n\n"
         "Commands: /ping /help"
     )
@@ -1352,7 +1352,7 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Terabox share -> files -> zip.\n"
         "FB / IG photo -> direct document. FB video -> document.\n"
         "YouTube video -> quality button. Shorts/TikTok -> auto 1080p.\n"
-        "Magnet link or .torrent file/URL -> download (raw) -> zip if needed. Max ~1.9GB, 60 min, seed-time 0.\n"
+        "EH ehtracker/.torrent -> gallery download (no extra install). Other torrents: HTTP web seeds, or magnet if aria2 is on the server.\n"
         "Any other link -> direct file (1 file as a document, several zipped, max 20 links).\n\n"
         "Limits: 2GB max file/zip, 60 min max video/torrent, no live stream.\n"
         "Every temp file is auto-deleted after sending."
@@ -1367,8 +1367,10 @@ def extract_magnet(text: str):
 
 
 def is_torrent_url(url: str) -> bool:
-    low = (url or "").lower().split('?', 1)[0]
-    return low.endswith('.torrent')
+    low = (url or "").lower()
+    if "ehtracker.org" in low:
+        return True
+    return low.split('?', 1)[0].endswith('.torrent')
 
 
 async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1861,12 +1863,208 @@ async def send_terabox(message, url: str):
 
 
 TORRENT_ERRORS = {
-    "NO_ARIA2": "Torrent support needs aria2c installed on the server.",
+    "NO_ARIA2": (
+        "This magnet/torrent needs a BitTorrent client. "
+        "For e-hentai: send the gallery link or the ehtracker .torrent — those work with no extra install."
+    ),
+    "BAD_TORRENT": "Could not read this .torrent file.",
     "TOO_BIG": "Torrent is over ~1.9GB — Telegram will not take it.",
     "TIMEOUT": "Torrent timed out (60 min) — few/no peers or too slow.",
     "FAIL": "Torrent download failed. Check the magnet/.torrent and try again.",
     "EMPTY": "Torrent finished but no files were found.",
 }
+
+EH_GALLERY_IN_TEXT_RE = re.compile(
+    r'https?://(?:e-hentai\.org|exhentai\.org)/g/\d+/[0-9a-f]+/?',
+    re.I,
+)
+
+
+def _bdecode(data: bytes, i: int = 0):
+    """Minimal bencode decoder (no third-party torrent libs)."""
+    if i >= len(data):
+        raise ValueError("BAD_TORRENT")
+    c = data[i:i + 1]
+    if c == b'i':
+        j = data.index(b'e', i)
+        return int(data[i + 1:j] or 0), j + 1
+    if c == b'l':
+        i += 1
+        out = []
+        while data[i:i + 1] != b'e':
+            v, i = _bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b'd':
+        i += 1
+        out = {}
+        while data[i:i + 1] != b'e':
+            k, i = _bdecode(data, i)
+            v, i = _bdecode(data, i)
+            out[k] = v
+        return out, i + 1
+    if c.isdigit():
+        j = data.index(b':', i)
+        n = int(data[i:j])
+        start = j + 1
+        return data[start:start + n], start + n
+    raise ValueError("BAD_TORRENT")
+
+
+def _bdecode_root(data: bytes):
+    try:
+        obj, _ = _bdecode(data, 0)
+        if not isinstance(obj, dict):
+            raise ValueError("BAD_TORRENT")
+        return obj
+    except Exception:
+        raise ValueError("BAD_TORRENT")
+
+
+def _b_str(v) -> str:
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
+    if isinstance(v, str):
+        return v
+    return ""
+
+
+def parse_torrent_bytes(data: bytes) -> dict:
+    """Parse .torrent → name/comment/webseeds/files (raw HTTP path, no BT client)."""
+    root = _bdecode_root(data)
+    info = root.get(b"info") or {}
+    name = _b_str(info.get(b"name"))
+    comment = _b_str(root.get(b"comment"))
+    publisher = _b_str(root.get(b"publisher"))
+    raw_urls = root.get(b"url-list") or []
+    if isinstance(raw_urls, (bytes, str)):
+        raw_urls = [raw_urls]
+    url_list = [_b_str(u).strip() for u in raw_urls if _b_str(u).strip()]
+    files = []
+    if b"files" in info:
+        for f in info.get(b"files") or []:
+            parts = f.get(b"path") or []
+            rel = "/".join(_b_str(p) for p in parts)
+            length = int(f.get(b"length") or 0)
+            if rel:
+                files.append({"path": rel, "length": length})
+    else:
+        length = int(info.get(b"length") or 0)
+        if name:
+            files.append({"path": name, "length": length})
+    return {
+        "name": name,
+        "comment": comment,
+        "publisher": publisher,
+        "url_list": url_list,
+        "files": files,
+        "total": sum(f["length"] for f in files),
+    }
+
+
+def gallery_url_from_torrent_meta(meta: dict):
+    """EH/exhentai gallery URL hidden in torrent comment/name (ehtracker torrents)."""
+    blob = " ".join([
+        meta.get("comment") or "",
+        meta.get("name") or "",
+        meta.get("publisher") or "",
+    ])
+    m = EH_GALLERY_IN_TEXT_RE.search(blob)
+    return m.group(0).rstrip("/") + "/" if m else None
+
+
+def load_torrent_bytes(source: str) -> bytes:
+    """Local path or http(s) .torrent URL → raw bytes."""
+    if os.path.isfile(source):
+        with open(source, "rb") as f:
+            data = f.read()
+        if not data:
+            raise ValueError("BAD_TORRENT")
+        return data
+    if source.lower().startswith(("http://", "https://")):
+        # ehtracker sometimes needs the same session stack as EH pages
+        if "ehtracker.org" in source.lower():
+            r = get_scraper().get(source, timeout=60)
+        else:
+            r = requests.get(
+                source, timeout=60,
+                headers={"User-Agent": TERA_UA, "Accept": "*/*"},
+            )
+        if r is None or getattr(r, "status_code", 0) != 200 or not r.content:
+            raise ValueError("BAD_TORRENT")
+        # reject HTML error pages pretending to be a torrent
+        if r.content.lstrip()[:1] not in (b"d", b"l", b"i"):
+            raise ValueError("BAD_TORRENT")
+        return r.content
+    raise ValueError("BAD_TORRENT")
+
+
+def blocking_webseed_download(meta: dict, workdir: str, byte_cb=None):
+    """Download torrent files via HTTP web seeds only (no BitTorrent client)."""
+    seeds = meta.get("url_list") or []
+    files = meta.get("files") or []
+    if not seeds or not files:
+        raise ValueError("NO_ARIA2")
+    total = meta.get("total") or 0
+    if total > TORRENT_MAX_BYTES:
+        raise ValueError("TOO_BIG")
+    folder = sanitize_folder_name(meta.get("name") or "torrent") or "torrent"
+    target = os.path.join(workdir, folder)
+    os.makedirs(target, exist_ok=True)
+    done_all = [0]
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": TERA_UA})
+
+    for fi in files:
+        rel = fi["path"].replace("\\", "/").lstrip("/")
+        out = os.path.join(target, *rel.split("/"))
+        os.makedirs(os.path.dirname(out) or target, exist_ok=True)
+        ok = False
+        for base in seeds:
+            base = base.rstrip("/")
+            # webseed forms: base/file  OR  base == full file URL when single-file
+            candidates = [f"{base}/{rel}", f"{base}/{os.path.basename(rel)}"]
+            if len(files) == 1:
+                candidates.insert(0, base)
+            for url in candidates:
+                try:
+                    with sess.get(url, stream=True, timeout=(30, 300)) as r:
+                        if r.status_code != 200:
+                            continue
+                        wrote = 0
+                        tmp = out + ".tmp"
+                        with open(tmp, "wb") as f:
+                            for chunk in r.iter_content(256 * 1024):
+                                if not chunk:
+                                    continue
+                                wrote += len(chunk)
+                                done_all[0] += len(chunk)
+                                if done_all[0] > TORRENT_MAX_BYTES:
+                                    raise ValueError("TOO_BIG")
+                                f.write(chunk)
+                                if byte_cb is not None:
+                                    try:
+                                        byte_cb(done_all[0], total)
+                                    except Exception:
+                                        pass
+                        if wrote < 1024:
+                            try:
+                                os.remove(tmp)
+                            except OSError:
+                                pass
+                            continue
+                        os.replace(tmp, out)
+                        ok = True
+                        break
+                except ValueError:
+                    raise
+                except Exception:
+                    continue
+            if ok:
+                break
+        if not ok:
+            raise ValueError("FAIL")
+    return target
 
 
 def _dir_nbytes(root: str) -> int:
@@ -1928,8 +2126,7 @@ def _aria2_active_stats(port: int):
 
 
 def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
-    """Download a magnet, .torrent URL, or local .torrent via aria2c (seed-time 0).
-    Returns target_dir with raw completed files. Raises ValueError(NO_ARIA2/...)."""
+    """Download via system aria2c only (optional). Prefer gallery/webseed paths first."""
     import subprocess
 
     aria = shutil.which("aria2c")
@@ -2047,32 +2244,110 @@ def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
 
 
 async def send_torrent(message, source: str):
-    """Magnet / .torrent URL / local .torrent -> download raw -> send (zip if many)."""
+    """Easy path: EH .torrent → gallery HTTP download. Else web seeds. Else optional aria2."""
     loop = asyncio.get_running_loop()
-    status = await message.reply_text("Starting torrent download...")
+    src = (source or "").strip()
+
+    # Magnets need a real BT client — skip straight to optional aria2.
+    if src.lower().startswith("magnet:"):
+        if not shutil.which("aria2c"):
+            await message.reply_text(TORRENT_ERRORS["NO_ARIA2"])
+            return
+        status = await message.reply_text("Starting torrent download...")
+        workdir = tempfile.mkdtemp(prefix="tgdl_")
+        try:
+            target = await asyncio.to_thread(
+                blocking_torrent_download, src, workdir,
+                make_torrent_progress_cb(status, loop),
+            )
+            files = sorted(p for p in Path(target).rglob("*") if p.is_file())
+            if not files:
+                await status.edit_text(TORRENT_ERRORS["EMPTY"])
+                return
+            if len(files) == 1:
+                fp = files[0]
+                size_mb = os.path.getsize(fp) / 1048576
+                await status.edit_text(f"Uploading {fp.name} ({size_mb:.1f}MB)...")
+                await send_one_file(message.chat, str(fp), fp.name)
+                await status.edit_text(f"Done! {fp.name} ({size_mb:.1f}MB).")
+                return
+            await zip_and_send(status, message.chat, target, _dir_nbytes(target))
+        except ValueError as e:
+            await status.edit_text(TORRENT_ERRORS.get(str(e), f"Error: {str(e)[:200]}"))
+        except Exception as e:
+            try:
+                await status.edit_text(f"Error: {str(e)[:300]}")
+            except Exception:
+                pass
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        return
+
+    status = await message.reply_text("Reading .torrent...")
     workdir = tempfile.mkdtemp(prefix="tgdl_")
     try:
-        target = await asyncio.to_thread(
-            blocking_torrent_download, source, workdir,
-            make_torrent_progress_cb(status, loop),
-        )
-        files = sorted(p for p in Path(target).rglob("*") if p.is_file())
-        if not files:
-            await status.edit_text(TORRENT_ERRORS["EMPTY"])
+        data = await asyncio.to_thread(load_torrent_bytes, src)
+        meta = await asyncio.to_thread(parse_torrent_bytes, data)
+
+        gallery = gallery_url_from_torrent_meta(meta)
+        if gallery:
+            print(f" Torrent → EH gallery: {gallery}", flush=True)
+            await status.edit_text(f"EH gallery found — downloading originals...\n{gallery}")
+            # send_as_zip owns its own status message; drop the temp "Reading" note
+            try:
+                await status.delete()
+            except Exception:
+                pass
+            await send_as_zip(message, gallery)
             return
-        if len(files) == 1:
-            fp = files[0]
-            size_mb = os.path.getsize(fp) / 1048576
-            if size_mb > 2000:
-                await status.edit_text(f"File too big ({size_mb:.0f}MB) — Telegram max 2GB.")
+
+        if meta.get("url_list"):
+            await status.edit_text("Downloading via HTTP web seeds...")
+            target = await asyncio.to_thread(
+                blocking_webseed_download, meta, workdir,
+                make_byte_progress_cb(status, loop, "Webseed downloading...", meta.get("total") or 0),
+            )
+            files = sorted(p for p in Path(target).rglob("*") if p.is_file())
+            if not files:
+                await status.edit_text(TORRENT_ERRORS["EMPTY"])
                 return
-            await status.edit_text(f"Uploading {fp.name} ({size_mb:.1f}MB)...")
-            k = await send_one_file(message.chat, str(fp), fp.name)
-            print(f"Torrent send kind: {k} ({fp.name})", flush=True)
-            await status.edit_text(f"Done! {fp.name} ({size_mb:.1f}MB).")
+            if len(files) == 1:
+                fp = files[0]
+                size_mb = os.path.getsize(fp) / 1048576
+                await status.edit_text(f"Uploading {fp.name} ({size_mb:.1f}MB)...")
+                await send_one_file(message.chat, str(fp), fp.name)
+                await status.edit_text(f"Done! {fp.name} ({size_mb:.1f}MB).")
+                return
+            await zip_and_send(status, message.chat, target, _dir_nbytes(target))
             return
-        total = _dir_nbytes(target)
-        await zip_and_send(status, message.chat, target, total)
+
+        # Optional: only if the host already has aria2 (Docker image).
+        if shutil.which("aria2c"):
+            # Prefer local .torrent path for aria2 when we fetched bytes from URL
+            tpath = src if os.path.isfile(src) else os.path.join(workdir, "input.torrent")
+            if not os.path.isfile(tpath):
+                with open(tpath, "wb") as f:
+                    f.write(data)
+            await status.edit_text("Starting torrent download...")
+            target = await asyncio.to_thread(
+                blocking_torrent_download, tpath, workdir,
+                make_torrent_progress_cb(status, loop),
+            )
+            files = sorted(p for p in Path(target).rglob("*") if p.is_file())
+            if not files:
+                await status.edit_text(TORRENT_ERRORS["EMPTY"])
+                return
+            if len(files) == 1:
+                fp = files[0]
+                size_mb = os.path.getsize(fp) / 1048576
+                await status.edit_text(f"Uploading {fp.name} ({size_mb:.1f}MB)...")
+                await send_one_file(message.chat, str(fp), fp.name)
+                await status.edit_text(f"Done! {fp.name} ({size_mb:.1f}MB).")
+                return
+            await zip_and_send(status, message.chat, target, _dir_nbytes(target))
+            return
+
+        await status.edit_text(TORRENT_ERRORS["NO_ARIA2"])
     except ValueError as e:
         await status.edit_text(TORRENT_ERRORS.get(str(e), f"Error: {str(e)[:200]}"))
     except Exception as e:
@@ -3228,7 +3503,7 @@ def main():
     app.add_handler(MessageHandler(
         (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, url_listener))
     ids_txt = ",".join(sorted(ALLOWED_ID_SET)) if ALLOWED_ID_SET else "everyone"
-    aria_ok = "yes" if shutil.which("aria2c") else "MISSING (torrent disabled)"
+    aria_ok = "yes" if shutil.which("aria2c") else "no (EH .torrent still works)"
     print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, JOBS={MAX_CONCURRENT_JOBS}, "
           f"ALLOWED_IDS={ids_txt}, aria2c={aria_ok})", flush=True)
     app.run_polling()

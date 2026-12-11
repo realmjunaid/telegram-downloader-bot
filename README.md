@@ -21,7 +21,8 @@ Bot API server (**2GB file support**).
 | Instagram posts, carousels & reels | Original-quality documents |
 | YouTube videos | Quality picker buttons (up to 1080p) |
 | YouTube Shorts, TikTok | Best quality automatically (up to 1080p) |
-| Magnet link / `.torrent` file or URL | Downloaded via aria2 (no seeding), sent raw or zipped |
+| EH ehtracker / `.torrent` (gallery) | Parsed → same original gallery download (no extra install) |
+| Magnet / other torrents | HTTP web seeds, or aria2 if already on the server |
 | Any direct file link | Downloaded and sent (up to 20 links per message) |
 
 - **Original quality, always** — bytes are never recompressed or converted
