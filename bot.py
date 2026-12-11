@@ -1095,9 +1095,9 @@ MEGA_PASSWORD = _env_value("MEGA_PASSWORD")
 
 # how many download jobs may run at once (too many fills the disk + 429 risk)
 try:
-    MAX_CONCURRENT_JOBS = max(1, int(_env_value("MAX_CONCURRENT_JOBS", "3") or "3"))
+    MAX_CONCURRENT_JOBS = max(1, int(_env_value("MAX_CONCURRENT_JOBS", "5") or "5"))
 except ValueError:
-    MAX_CONCURRENT_JOBS = 3
+    MAX_CONCURRENT_JOBS = 5
 JOB_SEM = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
 URL_RE = re.compile(r'https?://[^\s]+')
@@ -1292,6 +1292,31 @@ def make_byte_progress_cb(status, loop, label, total_bytes):
             txt = f"{label}\n{bar} {pct}% ({human_size(done_bytes)}/{human_size(tot)})"
         else:
             txt = f"{label}\n{human_size(done_bytes)} downloaded..."
+        asyncio.run_coroutine_threadsafe(_safe_edit(status, txt), loop)
+
+    return cb
+
+
+def make_torrent_progress_cb(status, loop):
+    """Torrent card: progress + download speed + seed/peer counts."""
+    state = {'t': 0.0}
+
+    def cb(done_bytes: int, total: int = 0, speed_bps: int = 0, seeds: int = 0, peers: int = 0):
+        now = time.monotonic()
+        if now - state['t'] < 3 and (not total or done_bytes < total):
+            return
+        state['t'] = now
+        if total:
+            pct = int(done_bytes * 100 / max(total, 1))
+            bar = '█' * (pct // 10) + '░' * (10 - pct // 10)
+            prog = f"{bar} {pct}% ({human_size(done_bytes)}/{human_size(total)})"
+        else:
+            prog = f"{human_size(done_bytes)} downloaded..."
+        speed = f"{human_size(speed_bps)}/s" if speed_bps else "—"
+        txt = (
+            f"Torrent downloading...\n{prog}\n"
+            f"Speed: {speed} | Seeds: {seeds} | Peers: {peers}"
+        )
         asyncio.run_coroutine_threadsafe(_safe_edit(status, txt), loop)
 
     return cb
@@ -1857,6 +1882,51 @@ def _dir_nbytes(root: str) -> int:
     return total
 
 
+def _free_tcp_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return int(s.getsockname()[1])
+
+
+def _aria2_rpc(port: int, method: str, params=None):
+    payload = {"jsonrpc": "2.0", "id": "tgdl", "method": method, "params": params or []}
+    r = requests.post(f"http://127.0.0.1:{port}/jsonrpc", json=payload, timeout=2)
+    r.raise_for_status()
+    data = r.json()
+    if "error" in data:
+        raise RuntimeError(str(data["error"])[:120])
+    return data.get("result")
+
+
+def _aria2_active_stats(port: int):
+    """Best active BT download: done/total/speed/seeds/peers. None if RPC not ready."""
+    try:
+        active = _aria2_rpc(port, "aria2.tellActive", [[
+            "gid", "status", "totalLength", "completedLength",
+            "downloadSpeed", "numSeeders", "connections",
+        ]]) or []
+        waiting = []
+        if not active:
+            waiting = _aria2_rpc(port, "aria2.tellWaiting", [0, 1, [
+                "gid", "status", "totalLength", "completedLength",
+                "downloadSpeed", "numSeeders", "connections",
+            ]]) or []
+        rows = active or waiting
+        if not rows:
+            return None
+        d = rows[0]
+        return {
+            "done": int(d.get("completedLength") or 0),
+            "total": int(d.get("totalLength") or 0),
+            "speed": int(d.get("downloadSpeed") or 0),
+            "seeds": int(d.get("numSeeders") or 0),
+            "peers": int(d.get("connections") or 0),
+        }
+    except Exception:
+        return None
+
+
 def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
     """Download a magnet, .torrent URL, or local .torrent via aria2c (seed-time 0).
     Returns target_dir with raw completed files. Raises ValueError(NO_ARIA2/...)."""
@@ -1877,16 +1947,20 @@ def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
             shutil.copy2(source, local)
         src = local
 
+    rpc_port = _free_tcp_port()
     cmd = [
         aria,
         f"--dir={out}",
+        "--enable-rpc",
+        f"--rpc-listen-port={rpc_port}",
+        "--rpc-listen-all=false",
         "--seed-time=0",
         "--max-upload-limit=1K",
         "--bt-enable-lpd=true",
         "--enable-dht=true",
         "--enable-peer-exchange=true",
-        "--summary-interval=5",
-        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--console-log-level=error",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
         "--file-allocation=none",
@@ -1894,7 +1968,7 @@ def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
         "--check-certificate=false",
         src,
     ]
-    print(f" aria2c start: {src[:120]}", flush=True)
+    print(f" aria2c start (rpc={rpc_port}): {src[:120]}", flush=True)
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
@@ -1911,8 +1985,10 @@ def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
                 except Exception:
                     pass
                 raise ValueError("TIMEOUT")
-            total = _dir_nbytes(out)
-            if total > TORRENT_MAX_BYTES:
+            stats = _aria2_active_stats(rpc_port)
+            done = (stats or {}).get("done") or _dir_nbytes(out)
+            total_len = (stats or {}).get("total") or 0
+            if done > TORRENT_MAX_BYTES or (total_len and total_len > TORRENT_MAX_BYTES):
                 proc.kill()
                 try:
                     proc.wait(timeout=10)
@@ -1920,9 +1996,23 @@ def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
                     pass
                 raise ValueError("TOO_BIG")
             now = time.time()
-            if byte_cb is not None and now - last_cb >= 4:
+            if byte_cb is not None and now - last_cb >= 3:
                 try:
-                    byte_cb(total, 0)
+                    if stats:
+                        byte_cb(
+                            stats["done"], stats["total"],
+                            speed_bps=stats["speed"],
+                            seeds=stats["seeds"],
+                            peers=stats["peers"],
+                        )
+                    else:
+                        byte_cb(done, 0)
+                except TypeError:
+                    # plain byte_cb(done, total) from older callers
+                    try:
+                        byte_cb(done, total_len)
+                    except Exception:
+                        pass
                 except Exception:
                     pass
                 last_cb = now
@@ -1964,7 +2054,7 @@ async def send_torrent(message, source: str):
     try:
         target = await asyncio.to_thread(
             blocking_torrent_download, source, workdir,
-            make_byte_progress_cb(status, loop, "Torrent downloading...", 0),
+            make_torrent_progress_cb(status, loop),
         )
         files = sorted(p for p in Path(target).rglob("*") if p.is_file())
         if not files:
@@ -3139,8 +3229,8 @@ def main():
         (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, url_listener))
     ids_txt = ",".join(sorted(ALLOWED_ID_SET)) if ALLOWED_ID_SET else "everyone"
     aria_ok = "yes" if shutil.which("aria2c") else "MISSING (torrent disabled)"
-    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, ALLOWED_IDS={ids_txt}, aria2c={aria_ok})",
-          flush=True)
+    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, JOBS={MAX_CONCURRENT_JOBS}, "
+          f"ALLOWED_IDS={ids_txt}, aria2c={aria_ok})", flush=True)
     app.run_polling()
 
 
