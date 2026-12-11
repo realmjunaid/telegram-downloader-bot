@@ -1012,17 +1012,25 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 # Fixed 2000MB (2GB) per zip — the local Bot API server's max limit.
 # Telegram will not take more, so do not raise this above 2000.
 MAX_ZIP_MB = 2000
-ALLOWED_IDS = os.getenv("ALLOWED_IDS", "").strip()  # optional: "123,456" — when empty, everyone can use the bot
+def _env_value(name: str, default: str = "") -> str:
+    """Read env and strip inline `#` comments (some panels keep them in the value)."""
+    raw = os.getenv(name, default)
+    if raw is None:
+        return default
+    return raw.split("#", 1)[0].strip()
+
+
+ALLOWED_IDS = _env_value("ALLOWED_IDS")  # optional: "123,456" — empty = everyone
 # when using the local Bot API server (docker-compose): http://botapi:8081
-API_BASE_URL = os.getenv("TELEGRAM_API_BASE_URL", "").strip()
-API_BASE_FILE_URL = os.getenv("TELEGRAM_API_BASE_FILE_URL", "").strip()
+API_BASE_URL = _env_value("TELEGRAM_API_BASE_URL")
+API_BASE_FILE_URL = _env_value("TELEGRAM_API_BASE_FILE_URL")
 # a Mega Pro login raises the quota (optional — anonymous when empty).
-MEGA_EMAIL = os.getenv("MEGA_EMAIL", "").strip()
-MEGA_PASSWORD = os.getenv("MEGA_PASSWORD", "").strip()
+MEGA_EMAIL = _env_value("MEGA_EMAIL")
+MEGA_PASSWORD = _env_value("MEGA_PASSWORD")
 
 # how many download jobs may run at once (too many fills the disk + 429 risk)
 try:
-    MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "3").strip()))
+    MAX_CONCURRENT_JOBS = max(1, int(_env_value("MAX_CONCURRENT_JOBS", "3") or "3"))
 except ValueError:
     MAX_CONCURRENT_JOBS = 3
 JOB_SEM = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
@@ -1035,6 +1043,8 @@ PENDING_Q = {}
 INFO_CACHE = {}
 INFO_TTL = 600
 
+ALLOWED_ID_SET = {x.strip() for x in ALLOWED_IDS.split(",") if x.strip()}
+
 
 def is_youtube_video(url):
     """Regular YT video (buttons). Shorts auto-highest."""
@@ -1043,12 +1053,9 @@ def is_youtube_video(url):
 
 
 def is_allowed(user_id: int) -> bool:
-    if not ALLOWED_IDS:
+    if not ALLOWED_ID_SET:
         return True
-    try:
-        return str(user_id) in [x.strip() for x in ALLOWED_IDS.split(",")]
-    except Exception:
-        return True
+    return str(user_id) in ALLOWED_ID_SET
 
 
 def make_zip_parts(src_dir: str, out_dir: str, base_name: str, max_bytes: int, progress_cb=None):
@@ -1265,7 +1272,10 @@ async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # in channel posts effective_user can be None — avoid a crash (allow public channels)
     user = update.effective_user
     if user is not None and not is_allowed(user.id):
+        print(f"Ignored URL from unauthorized user_id={user.id} "
+              f"(ALLOWED_IDS={ALLOWED_IDS or 'empty'})", flush=True)
         return
+    print(f"URL job from user_id={getattr(user, 'id', None)}: {text[:120]}", flush=True)
     # concurrent job limit — too many jobs at once can fill the disk
     async with JOB_SEM:
         await route_url(update, text)
@@ -2813,7 +2823,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_quality_choice, pattern=r"^q:"))
     app.add_handler(MessageHandler(
         (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, url_listener))
-    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB})")
+    ids_txt = ",".join(sorted(ALLOWED_ID_SET)) if ALLOWED_ID_SET else "everyone"
+    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, ALLOWED_IDS={ids_txt})", flush=True)
     app.run_polling()
 
 
