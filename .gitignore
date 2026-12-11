@@ -7,4 +7,7 @@ tmp/
 downloads/
 cookies.txt
 cookies/
+bin/aria2c
+bin/aria2c-static.tar.xz
+_probe_archive.py
 
