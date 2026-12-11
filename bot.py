@@ -207,24 +207,70 @@ def extract_original_filename(soup, media_url, resp):
     return None
 
 
+def _file_looks_like_media(path: str) -> bool:
+    """Reject HTML/JSON error pages left by a failed download (resume must not skip them)."""
+    try:
+        if os.path.getsize(path) <= 10240:
+            return False
+        with open(path, 'rb') as f:
+            head = f.read(200).lstrip()[:200].lower()
+        if head.startswith(b'<') and (b'<html' in head or b'<!doctype' in head):
+            return False
+        if head.startswith((b'{', b'["', b'[{"')):
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def already_downloaded(target_dir, i):
     """001.* or '001 - *.ext' — resume if either format exists (site sorting preserved)."""
     prefix_num = f"{i:03d}"
     # old format: 001.jpg
     for e in MEDIA_EXTS:
         p = os.path.join(target_dir, f"{prefix_num}.{e}")
-        if os.path.exists(p) and os.path.getsize(p) > 10240:
+        if _file_looks_like_media(p):
             return True
     # new format: 001 - original.webp (.tmp skipped — crash leftover)
     for p in glob.glob(os.path.join(target_dir, f"{prefix_num} - .*")):
         if p.endswith(".tmp"):
             continue
+        if _file_looks_like_media(p):
+            return True
+    return False
+
+
+def stream_response_to_file(resp, path, min_bytes=10240, max_bytes=None):
+    """Write response body to path atomically (streamed). Returns (nbytes, head64) or (None, None)."""
+    tmp = path + ".tmp"
+    wrote = 0
+    head = b""
+    try:
+        with open(tmp, 'wb') as f:
+            for chunk in resp.iter_content(chunk_size=256 * 1024):
+                if not chunk:
+                    continue
+                if len(head) < 64:
+                    head += chunk[: 64 - len(head)]
+                wrote += len(chunk)
+                if max_bytes is not None and wrote > max_bytes:
+                    raise ValueError("too big")
+                f.write(chunk)
+        if wrote < min_bytes or is_html_page(resp, head):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return None, None
+        os.replace(tmp, path)
+        return wrote, head
+    except Exception:
         try:
-            if os.path.getsize(p) > 10240:
-                return True
+            if os.path.exists(tmp):
+                os.remove(tmp)
         except OSError:
             pass
-    return False
+        return None, None
 
 
 def extract_media_url(soup, page_url):
@@ -441,8 +487,12 @@ def scan_eh_gallery(gallery_url):
         current_url = next_page
         time.sleep(random.uniform(0.2, 0.5))
 
-    if count is None:
+    # Prefer collected page links over the gallery meta counter (meta can overshoot
+    # when pagination stops early / Cloudflare truncates a page).
+    if page_urls:
         count = len(page_urls)
+    elif count is None:
+        count = 0
     return {'title': title, 'page_urls': page_urls, 'count': count, 'est_bytes': size}
 
 
@@ -485,23 +535,25 @@ def download_eh_gallery(gallery_url, save_path=".", progress_cb=None, prescan=No
                 return f"[{i}/{total_images}]  Image/video link not found."
 
             img_res = safe_get(
-                media_url, timeout=60, retries=IMG_RETRIES, quiet=True,
+                media_url, timeout=60, retries=IMG_RETRIES, quiet=True, stream=True,
                 extra_headers={'Referer': page_url,
                                'Accept': '*/*'},
             )
             if img_res is None:
                 return f"[{i}/{total_images}]  Media fail after retry."
 
-            img_data = img_res.content
-            if len(img_data) < 10240:
-                return f"[{i}/{total_images}]  Too small ({len(img_data)}b)."
+            # Stream raw bytes — keep original quality, avoid loading whole gallery into RAM.
+            # Temp name first; rename after magic-based extension fix.
+            tmp_raw = os.path.join(target_dir, f"{i:03d}.part")
+            nbytes, head = stream_response_to_file(img_res, tmp_raw, min_bytes=10240)
+            try:
+                img_res.close()
+            except Exception:
+                pass
+            if nbytes is None:
+                return f"[{i}/{total_images}]  Media fail (empty/HTML/too small)."
 
-            # A Cloudflare error page (HTML) saved as an image would arrive in
-            # Telegram as a blank/broken file — so reject HTML content.
-            if is_html_page(img_res, img_data):
-                return f"[{i}/{total_images}]  Skipped (HTML, not media)."
-
-            ext = fix_ext_by_magic(img_data, decide_ext(media_url, img_res))
+            ext = fix_ext_by_magic(head or b"", decide_ext(media_url, img_res))
 
             # Original title + sorting: '001 - NAME.webp'
             # the number prefix keeps the site's exact order in the local folder,
@@ -513,12 +565,16 @@ def download_eh_gallery(gallery_url, save_path=".", progress_cb=None, prescan=No
                 filename = os.path.join(target_dir, f"{i:03d} - {stem}.{ext}")
             else:
                 filename = os.path.join(target_dir, f"{i:03d}.{ext}")
-            tmpfile = filename + ".tmp"
-            with open(tmpfile, 'wb') as f:
-                f.write(img_data)
-            os.replace(tmpfile, filename)
+            try:
+                os.replace(tmp_raw, filename)
+            except OSError:
+                try:
+                    os.remove(tmp_raw)
+                except OSError:
+                    pass
+                return f"[{i}/{total_images}]  Save fail."
             label = 'video' if ext in ('mp4', 'webm', 'm4v', 'mov') else ('animated' if ext in ('webp', 'gif') else 'image')
-            return f"[{i}/{total_images}]  {label} {os.path.basename(filename)} ({len(img_data)//1024} KB)"
+            return f"[{i}/{total_images}]  {label} {os.path.basename(filename)} ({nbytes//1024} KB)"
         except Exception as e:
             return f"[{i}/{total_images}]  {str(e)[:100]}"
 
@@ -699,33 +755,42 @@ def download_pawchive_post(post_url, save_path=".", progress_cb=None, prescan=No
         if already_downloaded(target_dir, i):
             return f"[{i}/{len(items)}]  Skipped (exists)."
         url = base + path if path.startswith('/') else base + '/' + path
-        r = safe_get(url, timeout=60, retries=IMG_RETRIES, quiet=True,
+        r = safe_get(url, timeout=60, retries=IMG_RETRIES, quiet=True, stream=True,
                      extra_headers={'Referer': post_url, 'Accept': '*/*'})
+        used_preview = False
         if r is None and has_full:
             # sometimes the flag is set but the file is missing — preview fallback
             url = 'https://img.pawchive.pw/thumbnail/data' + path
-            r = safe_get(url, timeout=60, retries=IMG_RETRIES, quiet=True,
+            r = safe_get(url, timeout=60, retries=IMG_RETRIES, quiet=True, stream=True,
                          extra_headers={'Referer': post_url, 'Accept': '*/*'})
+            used_preview = r is not None
         if r is None:
             return f"[{i}/{len(items)}]  Fail: {name}"
-        data = r.content
-        if len(data) < 10240:
-            return f"[{i}/{len(items)}]  Too small ({len(data)}b): {name}"
-        if is_html_page(r, data):
-            return f"[{i}/{len(items)}]  Skipped (HTML, not media): {name}"
+        tmp_raw = out + ".part"
+        nbytes, head = stream_response_to_file(r, tmp_raw, min_bytes=10240)
+        try:
+            r.close()
+        except Exception:
+            pass
+        if nbytes is None:
+            return f"[{i}/{len(items)}]  Fail (empty/HTML/too small): {name}"
         # a mismatched extension breaks clients — bytes stay identical, only the ext is fixed
         if '.' in safe_name:
             stem, dot, e = safe_name.rpartition('.')
-            fixed = fix_ext_by_magic(data, e.lower())
+            fixed = fix_ext_by_magic(head or b"", e.lower())
             if fixed != e.lower():
                 safe_name = f"{stem}.{fixed}"
                 out = os.path.join(target_dir, f"{i:03d} - {safe_name}")
-        tmp = out + ".tmp"
-        with open(tmp, 'wb') as f:
-            f.write(data)
-        os.replace(tmp, out)
-        tag = ' (preview)' if (not has_full or '/thumbnail/' in url) else ''
-        return f"[{i}/{len(items)}]  {os.path.basename(out)}{tag} ({len(data)//1024} KB)"
+        try:
+            os.replace(tmp_raw, out)
+        except OSError:
+            try:
+                os.remove(tmp_raw)
+            except OSError:
+                pass
+            return f"[{i}/{len(items)}]  Save fail: {name}"
+        tag = ' (preview)' if (not has_full or used_preview or '/thumbnail/' in url) else ''
+        return f"[{i}/{len(items)}]  {os.path.basename(out)}{tag} ({nbytes//1024} KB)"
 
     prevent_sleep_start()
     try:
@@ -1036,6 +1101,10 @@ except ValueError:
 JOB_SEM = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
 URL_RE = re.compile(r'https?://[^\s]+')
+MAGNET_RE = re.compile(r'magnet:\?[^\s<>"\']+', re.I)
+# Torrent jobs: Telegram 2GB cap + give up if peers never finish
+TORRENT_MAX_BYTES = 1900 * 1024 * 1024
+TORRENT_TIMEOUT_SEC = 60 * 60
 
 # YT quality choice: key -> {"url": ..., "user_id": ..., "ts": ...}
 PENDING_Q = {}
@@ -1094,12 +1163,14 @@ def make_zip_parts(src_dir: str, out_dir: str, base_name: str, max_bytes: int, p
     open_new_part()
     total = len(files)
     skipped_big = 0
+    # Leave headroom for zip local/central headers so Telegram never sees a >2GB part.
+    budget = max(max_bytes - min(max_bytes // 100, 8 * 1024 * 1024), max_bytes // 2)
     for n, f in enumerate(files, start=1):
         try:
             fsize = f.stat().st_size
         except OSError:
             continue  # the file disappeared (crash race) — skip it
-        if fsize > max_bytes:
+        if fsize > budget:
             # a single file above the limit — Telegram will not take it, skip
             print(f" Skip oversize ({fsize//1048576}MB): {f.name}", flush=True)
             skipped_big += 1
@@ -1110,7 +1181,7 @@ def make_zip_parts(src_dir: str, out_dir: str, base_name: str, max_bytes: int, p
                     pass
             continue
         # open a new part once the previous one is full
-        if cur_size > 0 and cur_size + fsize > max_bytes:
+        if cur_size > 0 and cur_size + fsize > budget:
             open_new_part()
         arc = os.path.relpath(f, src_dir)
         cur_zip.write(f, arc)
@@ -1236,6 +1307,7 @@ async def start_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "- Facebook post (photo/video)\n"
         "- Instagram post/reel\n"
         "- YouTube / TikTok video\n"
+        "- Magnet link / .torrent file\n"
         "- Any direct file link\n\n"
         "Commands: /ping /help"
     )
@@ -1255,10 +1327,23 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Terabox share -> files -> zip.\n"
         "FB / IG photo -> direct document. FB video -> document.\n"
         "YouTube video -> quality button. Shorts/TikTok -> auto 1080p.\n"
+        "Magnet link or .torrent file/URL -> download (raw) -> zip if needed. Max ~1.9GB, 60 min, seed-time 0.\n"
         "Any other link -> direct file (1 file as a document, several zipped, max 20 links).\n\n"
-        "Limits: 2GB max file/zip, 60 min max video, no live stream.\n"
+        "Limits: 2GB max file/zip, 60 min max video/torrent, no live stream.\n"
         "Every temp file is auto-deleted after sending."
     )
+
+
+def extract_magnet(text: str):
+    m = MAGNET_RE.search(text or "")
+    if not m:
+        return None
+    return m.group(0).rstrip('.,;:!?)\'"')
+
+
+def is_torrent_url(url: str) -> bool:
+    low = (url or "").lower().split('?', 1)[0]
+    return low.endswith('.torrent')
 
 
 async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1267,7 +1352,7 @@ async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     # media captions can contain a URL too
     text = msg.text or msg.caption or ""
-    if not URL_RE.search(text):
+    if not URL_RE.search(text) and not extract_magnet(text):
         return
     # in channel posts effective_user can be None — avoid a crash (allow public channels)
     user = update.effective_user
@@ -1281,9 +1366,42 @@ async def url_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await route_url(update, text)
 
 
+async def torrent_doc_listener(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """User sent a .torrent document — download it then run the torrent job."""
+    msg = update.message
+    if not msg or not msg.document:
+        return
+    name = (msg.document.file_name or "").lower()
+    if not name.endswith(".torrent"):
+        return
+    user = update.effective_user
+    if user is not None and not is_allowed(user.id):
+        print(f"Ignored .torrent from unauthorized user_id={user.id}", flush=True)
+        return
+    print(f"Torrent file from user_id={getattr(user, 'id', None)}: {msg.document.file_name}", flush=True)
+    async with JOB_SEM:
+        staging = tempfile.mkdtemp(prefix="tgdl_")
+        try:
+            tpath = os.path.join(staging, "input.torrent")
+            tg_file = await msg.document.get_file()
+            await tg_file.download_to_drive(custom_path=tpath)
+            await send_torrent(msg, tpath)
+        except Exception as e:
+            try:
+                await msg.reply_text(f"Torrent error: {str(e)[:200]}")
+            except Exception:
+                pass
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 async def route_url(update: Update, text: str = None):
     if text is None:
         text = update.message.text or update.message.caption or ""
+    magnet = extract_magnet(text)
+    if magnet:
+        await send_torrent(update.message, magnet)
+        return
     urls = [u.rstrip('.,;:!?)\'"')
             for u in URL_RE.findall(text)
             if u.rstrip('.,;:!?)\'"')]
@@ -1308,6 +1426,9 @@ async def route_url(update: Update, text: str = None):
         return
     if "e-hentai.org" in url or "exhentai.org" in url or "pawchive.pw" in url:
         await send_as_zip(update.message, url)
+        return
+    if is_torrent_url(url):
+        await send_torrent(update.message, url)
         return
     await send_direct(update.message, urls)
 
@@ -1714,8 +1835,168 @@ async def send_terabox(message, url: str):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+TORRENT_ERRORS = {
+    "NO_ARIA2": "Torrent support needs aria2c installed on the server.",
+    "TOO_BIG": "Torrent is over ~1.9GB — Telegram will not take it.",
+    "TIMEOUT": "Torrent timed out (60 min) — few/no peers or too slow.",
+    "FAIL": "Torrent download failed. Check the magnet/.torrent and try again.",
+    "EMPTY": "Torrent finished but no files were found.",
+}
+
+
+def _dir_nbytes(root: str) -> int:
+    total = 0
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if fn.endswith(('.aria2', '.torrent')):
+                continue
+            try:
+                total += os.path.getsize(os.path.join(dirpath, fn))
+            except OSError:
+                pass
+    return total
+
+
+def blocking_torrent_download(source: str, workdir: str, byte_cb=None):
+    """Download a magnet, .torrent URL, or local .torrent via aria2c (seed-time 0).
+    Returns target_dir with raw completed files. Raises ValueError(NO_ARIA2/...)."""
+    import subprocess
+
+    aria = shutil.which("aria2c")
+    if not aria:
+        raise ValueError("NO_ARIA2")
+
+    out = os.path.join(workdir, "torrent")
+    os.makedirs(out, exist_ok=True)
+
+    # If caller passed a local .torrent outside workdir, copy it in (stable path).
+    src = source
+    if os.path.isfile(source):
+        local = os.path.join(workdir, "input.torrent")
+        if os.path.abspath(source) != os.path.abspath(local):
+            shutil.copy2(source, local)
+        src = local
+
+    cmd = [
+        aria,
+        f"--dir={out}",
+        "--seed-time=0",
+        "--max-upload-limit=1K",
+        "--bt-enable-lpd=true",
+        "--enable-dht=true",
+        "--enable-peer-exchange=true",
+        "--summary-interval=5",
+        "--console-log-level=warn",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--file-allocation=none",
+        "--continue=true",
+        "--check-certificate=false",
+        src,
+    ]
+    print(f" aria2c start: {src[:120]}", flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    t0 = time.time()
+    last_cb = 0.0
+    try:
+        while proc.poll() is None:
+            if time.time() - t0 > TORRENT_TIMEOUT_SEC:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                raise ValueError("TIMEOUT")
+            total = _dir_nbytes(out)
+            if total > TORRENT_MAX_BYTES:
+                proc.kill()
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                raise ValueError("TOO_BIG")
+            now = time.time()
+            if byte_cb is not None and now - last_cb >= 4:
+                try:
+                    byte_cb(total, 0)
+                except Exception:
+                    pass
+                last_cb = now
+            time.sleep(2)
+        if proc.returncode not in (0, None):
+            raise ValueError("FAIL")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+
+    # Drop aria2 control / metadata leftovers — keep only content files.
+    for dirpath, _, filenames in os.walk(out):
+        for fn in filenames:
+            if fn.endswith(('.aria2', '.torrent')):
+                try:
+                    os.remove(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+
+    files = [p for p in Path(out).rglob("*") if p.is_file()]
+    if not files:
+        raise ValueError("EMPTY")
+    total = _dir_nbytes(out)
+    if total > TORRENT_MAX_BYTES:
+        raise ValueError("TOO_BIG")
+    print(f" aria2c done: {len(files)} files, {total // 1048576}MB", flush=True)
+    return out
+
+
+async def send_torrent(message, source: str):
+    """Magnet / .torrent URL / local .torrent -> download raw -> send (zip if many)."""
+    loop = asyncio.get_running_loop()
+    status = await message.reply_text("Starting torrent download...")
+    workdir = tempfile.mkdtemp(prefix="tgdl_")
+    try:
+        target = await asyncio.to_thread(
+            blocking_torrent_download, source, workdir,
+            make_byte_progress_cb(status, loop, "Torrent downloading...", 0),
+        )
+        files = sorted(p for p in Path(target).rglob("*") if p.is_file())
+        if not files:
+            await status.edit_text(TORRENT_ERRORS["EMPTY"])
+            return
+        if len(files) == 1:
+            fp = files[0]
+            size_mb = os.path.getsize(fp) / 1048576
+            if size_mb > 2000:
+                await status.edit_text(f"File too big ({size_mb:.0f}MB) — Telegram max 2GB.")
+                return
+            await status.edit_text(f"Uploading {fp.name} ({size_mb:.1f}MB)...")
+            k = await send_one_file(message.chat, str(fp), fp.name)
+            print(f"Torrent send kind: {k} ({fp.name})", flush=True)
+            await status.edit_text(f"Done! {fp.name} ({size_mb:.1f}MB).")
+            return
+        total = _dir_nbytes(target)
+        await zip_and_send(status, message.chat, target, total)
+    except ValueError as e:
+        await status.edit_text(TORRENT_ERRORS.get(str(e), f"Error: {str(e)[:200]}"))
+    except Exception as e:
+        try:
+            await status.edit_text(f"Error: {str(e)[:300]}")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def blocking_ytdlp_download(url, workdir, byte_cb=None, height=1080):
-    """Download video/image with yt-dlp (mp4, height cap, 1900MB cap). Returns [file paths].
+    """Download video/image with yt-dlp (best source <= height, 1900MB cap). Returns [file paths].
+    Prefers original streams (remux only) over lower-quality mp4-only picks.
     Raises ValueError(LIVE/TOO_LONG/TOO_BIG/LOGIN/NONE)."""
     import yt_dlp
 
@@ -1728,8 +2009,13 @@ def blocking_ytdlp_download(url, workdir, byte_cb=None, height=1080):
                 pass
 
     opts = {
-        'format': (f'bv*[height<={height}][ext=mp4]+ba[ext=m4a]/bv*[height<={height}]+ba/'
-                   f'b[height<={height}][ext=mp4]/b[height<={height}]/best'),
+        # Best video+audio at/under height first (any codec) — remux keeps quality.
+        # MP4/M4A preferred next for Telegram-friendly containers without re-encoding.
+        'format': (
+            f'bv*[height<={height}]+ba/'
+            f'bv*[height<={height}][ext=mp4]+ba[ext=m4a]/'
+            f'b[height<={height}]/best[height<={height}]/best'
+        ),
         'merge_output_format': 'mp4',
         'max_filesize': 1900 * 1024 * 1024,
         'noplaylist': True,
@@ -1844,15 +2130,14 @@ def fetch_video_info(url):
 
 
 def available_heights(info, cap=1080):
-    """mp4 heights from the info (up to cap), largest first. Max 5."""
+    """Video heights from the info (up to cap), largest first. Max 5.
+    Includes VP9/AV1 ladders — not only mp4 — so quality buttons match real best."""
     seen = set()
     for f in info.get('formats') or []:
         h = f.get('height')
         if not h or h > cap:
             continue
         if f.get('vcodec') in (None, 'none'):
-            continue
-        if (f.get('ext') or '') != 'mp4' and f.get('protocol', '') not in ('https', 'http'):
             continue
         seen.add(int(h))
     return sorted(seen, reverse=True)[:5]
@@ -1974,7 +2259,9 @@ async def on_quality_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         PENDING_Q.pop(key, None)
         await q.edit_message_text("Expired — send the link again.")
         return
-    if q.from_user.id != item["user_id"] and not is_allowed(q.from_user.id):
+    # Only the user who requested the link may pick quality (never gate on is_allowed —
+    # when ALLOWED_IDS is empty is_allowed is always True and would let anyone hijack).
+    if q.from_user.id != item["user_id"]:
         await q.edit_message_text("This download belongs to another user — send your own link.")
         return
     PENDING_Q.pop(key, None)
@@ -2305,8 +2592,8 @@ def blocking_facebook_download(url, workdir, byte_cb=None):
                 pass
             return None
 
-    # a video post (no photo set) -> the video. A multi-photo post must not include another video.
-    if len(union) <= 1:
+    # Video only when there is no photo set. A single-photo post must not grab a stray video.
+    if not union:
         for i, vu in enumerate(fb_candidate_videos(page), start=1):
             if fetch(vu, 'video', i):
                 return target_dir, 1
@@ -2417,12 +2704,26 @@ def parse_ig_shortcode(url):
 
 
 def ig_best_block_url(block):
-    """Largest rendition from the candidates block (s1080 > p720 > base)."""
+    """Largest rendition from a candidates block (by width×height, not capped at s1080)."""
+    pairs = re.findall(
+        r'"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)\s*,\s*"url"\s*:\s*"([^"]+)"',
+        block,
+    )
+    if not pairs:
+        pairs2 = re.findall(
+            r'"url"\s*:\s*"([^"]+)"\s*,\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)',
+            block,
+        )
+        pairs = [(w, h, u) for u, w, h in pairs2]
+    if pairs:
+        _w, _h, u = max(pairs, key=lambda t: int(t[0]) * int(t[1]))
+        return u.replace('\\/', '/').replace('\\u0026', '&')
     urls = [u.replace('\\/', '/').replace('\\u0026', '&')
             for u in re.findall(r'"url"\s*:\s*"([^"]+)"', block)]
     if not urls:
         return None
-    for pat in ('s1080x1080', 'p1080x1080', 'p720x720', 's750x750', 's640x640'):
+    for pat in ('s2048', 'p2048', 's1440', 'p1440', 's1080x1080', 'p1080x1080',
+                'p720x720', 's750x750', 's640x640'):
         for u in urls:
             if pat in u:
                 return u
@@ -2430,19 +2731,31 @@ def ig_best_block_url(block):
 
 
 def blocking_instagram_download(url, workdir, byte_cb=None):
-    """IG post: photo/carousel -> s1080 originals. Returns (target_dir, is_video).
-    A video post gives a video file. Raises ValueError(PAGE_FAIL/LOGIN/NO_PHOTO)."""
+    """IG post: largest photo/carousel originals, or raw MP4 for video/reel.
+    Returns (target_dir, is_video). Raises ValueError(PAGE_FAIL/LOGIN/NO_PHOTO)."""
     code = parse_ig_shortcode(url)
     if not code:
         raise ValueError("BAD_LINK")
+    is_reel = bool(re.search(r'instagram\.com/(?:reel|reels|tv)/', url, re.I))
     sess = get_scraper()
-    try:
-        r = sess.get(f'https://www.instagram.com/p/{code}/', timeout=40)
-    except Exception:
+    page = ""
+    paths = (
+        [f'https://www.instagram.com/reel/{code}/',
+         f'https://www.instagram.com/p/{code}/']
+        if is_reel else
+        [f'https://www.instagram.com/p/{code}/',
+         f'https://www.instagram.com/reel/{code}/']
+    )
+    for page_url in paths:
+        try:
+            r = sess.get(page_url, timeout=40)
+        except Exception:
+            continue
+        if r.status_code == 200 and len(r.text) >= 50000:
+            page = r.text
+            break
+    if not page:
         raise ValueError("PAGE_FAIL")
-    if r.status_code != 200 or len(r.text) < 50000:
-        raise ValueError("PAGE_FAIL")
-    page = r.text
 
     target_dir = os.path.join(workdir, sanitize_folder_name(f"ig_{code}"))
     os.makedirs(target_dir, exist_ok=True)
@@ -2499,7 +2812,17 @@ def blocking_instagram_download(url, workdir, byte_cb=None):
                 pass
             return None
 
-    # 1. photo/carousel blocks (skip profile pics, drop duplicate cover URLs)
+    vids = sorted(set(
+        u.replace('\\/', '/').replace('\\u0026', '&')
+        for u in re.findall(r'"video_url"\s*:\s*"([^"]+)"', page)
+    ))
+    # Video/reel first — candidates blocks are often just the poster JPEG.
+    if is_reel or vids:
+        for i, vu in enumerate(vids[:3], start=1):
+            if fetch(vu, i, '.mp4'):
+                return target_dir, True
+
+    # Photo / carousel: largest candidate per block
     seen, wins = set(), []
     for b in re.findall(r'"candidates"\s*:\s*\[(.*?)\]', page):
         pick = ig_best_block_url(b)
@@ -2528,16 +2851,6 @@ def blocking_instagram_download(url, workdir, byte_cb=None):
         files = [p for p in Path(target_dir).rglob("*") if p.is_file()]
         if files:
             return target_dir, False
-        # blocks existed but the download failed — may be a video, try below
-
-    # 2. video post
-    vids = sorted(set(
-        u.replace('\\/', '/').replace('\\u0026', '&')
-        for u in re.findall(r'"video_url"\s*:\s*"([^"]+)"', page)
-    ))
-    for i, vu in enumerate(vids[:3], start=1):
-        if fetch(vu, i, '.mp4'):
-            return target_dir, True
 
     files = [p for p in Path(target_dir).rglob("*") if p.is_file()]
     if not files:
@@ -2821,10 +3134,13 @@ def main():
     app.add_handler(CommandHandler("ping", ping_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CallbackQueryHandler(on_quality_choice, pattern=r"^q:"))
+    app.add_handler(MessageHandler(filters.Document.ALL, torrent_doc_listener))
     app.add_handler(MessageHandler(
         (filters.TEXT | filters.CAPTION) & ~filters.COMMAND, url_listener))
     ids_txt = ",".join(sorted(ALLOWED_ID_SET)) if ALLOWED_ID_SET else "everyone"
-    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, ALLOWED_IDS={ids_txt})", flush=True)
+    aria_ok = "yes" if shutil.which("aria2c") else "MISSING (torrent disabled)"
+    print(f"Bot running... (MAX_ZIP_MB={MAX_ZIP_MB}, ALLOWED_IDS={ids_txt}, aria2c={aria_ok})",
+          flush=True)
     app.run_polling()
 
 

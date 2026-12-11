@@ -5,9 +5,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# yt-dlp 1080p+ merge-er jonno ffmpeg lage
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists
+# ffmpeg = yt-dlp merges; aria2 = magnet/.torrent downloads
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg aria2 \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
